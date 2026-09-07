@@ -633,9 +633,9 @@ class ProcesadorPortal:
                         self.ultimo_spawn_ok = ahora
 
             # --- Gesto: dos puños a la vez -> alterna modo 2D/3D ---
-            if cantidad_puños == 2 and (ahora - self.ultimo_cambio_modo > self.config.cooldown_modo_seg):
-                self.modo_3d = not self.modo_3d
-                self.ultimo_cambio_modo = ahora
+            #if cantidad_puños == 2 and (ahora - self.ultimo_cambio_modo > self.config.cooldown_modo_seg):
+            #    self.modo_3d = not self.modo_3d
+            #    self.ultimo_cambio_modo = ahora
 
             if self.modo_3d:
                 if len(puntas_por_mano) == 2:
@@ -676,7 +676,7 @@ class ProcesadorPortal:
     def _dibujar_hud(self, frame: np.ndarray, es_moño: bool) -> None:
         """HUD = texto informativo superpuesto (modo actual, filtro actual, controles)."""
         texto_modo = "3D Mesh" if self.modo_3d else ("2D Moño" if es_moño else "2D Cuadrado")
-        cv2.putText(frame, f"MODO: {texto_modo} [Tecla 'C' / Doble punio]", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        cv2.putText(frame, f"MODO: {texto_modo} [Tecla 'C' / Doble punio][Opcion Inhabilitada por el Programador]", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
         cv2.putText(frame, f"FILTRO: {self.nombre_filtro_actual.upper()} [Pellizca / Tecla 'N'/'P']", (15, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
         cv2.putText(frame, f"ESFERAS: 'OK' para tirarlas / Tecla 'B' cambia su imagen", (15, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
         cv2.putText(frame, "'Q' para salir", (15, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
@@ -739,8 +739,8 @@ def principal() -> None:
         tecla = cv2.waitKey(1) & 0xFF
         if tecla == ord("q"):
             break
-        elif tecla == ord("c"):
-            procesador.modo_3d = not procesador.modo_3d
+        #elif tecla == ord("c"):
+        #    procesador.modo_3d = not procesador.modo_3d
         elif tecla == ord("n"):
             procesador.ciclar_filtro(1)
         elif tecla == ord("p"):
