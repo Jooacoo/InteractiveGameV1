@@ -583,7 +583,7 @@ class ProcesadorPortal:
         frente = cv2.bitwise_and(roi_procesada, mascara_3c)
         frame[y : y + h, x : x + w] = cv2.add(fondo, frente)
 
-        "cv2.polylines(frame, [poligono], isClosed=True, color=(255, 255, 255), thickness=2)" #Este remarca con blanco los bordes
+        cv2.polylines(frame, [poligono], isClosed=True, color=(255, 255, 255), thickness=1) #Este remarca con blanco los bordes
 
         color_particula = COLORES_FILTROS.get(clave_filtro, (255, 255, 255))
         self.sistema_particulas.generar_en_borde(poligono, color_particula, self.config.particulas_por_generacion)
