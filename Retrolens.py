@@ -24,6 +24,8 @@ from typing import Dict, List, Tuple, Callable
 
 import cv2
 import mediapipe as mp
+from mediapipe.tasks import python as mp_tasks
+from mediapipe.tasks.python import vision as mp_vision
 import numpy as np
 
 
@@ -44,7 +46,7 @@ def resolver_ruta_recurso(ruta: str) -> str:
 
 @dataclass
 class ConfiguracionPipeline:
-    """Todos los "números mágicos" del programa juntos acá, para poder
+    """Todos los numeros del programa estan acá, para poder
     tunearlos sin tener que buscar dentro de la lógica de cada función."""
 
     # --- Cámara y tamaño de procesamiento ---
@@ -62,10 +64,23 @@ class ConfiguracionPipeline:
     particulas_por_generacion: int = 4
     max_particulas: int = 260
 
-    # --- Logo fijo de la esquina ---
+    # --- Logo fijo de la esquina (abajo a la izquierda) ---
     ruta_logo: str = "assets/chalintech_logo.png"
     ancho_logo: int = 170
     margen_logo_px: int = 16
+
+    # --- Segundo logo fijo, en la esquina de abajo a la derecha ---
+    # Para activarlo: poné la ruta de la imagen acá (por ejemplo
+    # "assets/otro_logo.png") y listo. Si la dejás vacía o el archivo
+    # no existe, el programa simplemente no dibuja nada ahí, sin romperse.
+    ruta_logo_secundario: str = ""
+    ancho_logo_secundario: int = 170
+    margen_logo_secundario_px: int = 16
+
+    # --- Modelo de detección de manos (API nueva de MediaPipe 1.x) ---
+    # Hay que descargarlo una vez en la Pi (ver instrucciones), se guarda
+    # en assets/ junto con las demás imágenes del proyecto.
+    ruta_modelo_manos: str = "assets/hand_landmarker.task"
 
     # --- Esferas del logo, con el gesto "OK" 👌 ---
     # Lista de imágenes disponibles para las bolitas: se puede tener más
@@ -73,7 +88,7 @@ class ConfiguracionPipeline:
     rutas_sprites_bolitas: List[str] = field(
         default_factory=lambda: [
             "assets/chalintech_icon.png",
-            "assets/chalintech_icon_alt_outline.png",
+            "assets/EkoLogo.png",
         ]
     )
     cooldown_gesto_ok_seg: float = 0.12
@@ -81,6 +96,11 @@ class ConfiguracionPipeline:
     bolitas_por_generacion: int = 6
     max_bolitas: int = 60
     gravedad_bolitas_px_s2: float = 420.0
+    # Tamaño (en píxeles) que puede tener cada bolita al nacer, elegido al
+    # azar entre estos dos valores. Para hacerlas más grandes o más chicas,
+    # solo hay que cambiar estos dos números.
+    tamaño_min_bolita_px: int = 70
+    tamaño_max_bolita_px: int = 100
     # Qué tan arriba del borde superior aparecen (para que "entren" a cuadro
     # ya cayendo, en vez de aparecer de golpe pegadas al borde).
     margen_superior_spawn_px: float = 40.0
@@ -109,6 +129,8 @@ def cargar_imagen_rgba(ruta: str):
     Si el archivo no existe, avisa por consola y devuelve None en vez
     de romper el programa (el elemento visual simplemente no se dibuja).
     La ruta se resuelve siempre relativa a la carpeta del script."""
+    if not ruta:
+        return None  # ruta vacía = ese logo está desactivado a propósito
     ruta_resuelta = resolver_ruta_recurso(ruta)
     img = cv2.imread(ruta_resuelta, cv2.IMREAD_UNCHANGED)
     if img is None:
@@ -122,8 +144,16 @@ def cargar_imagen_rgba(ruta: str):
     return img
 
 
-def superponer_logo(frame: np.ndarray, logo_rgba, ancho_objetivo: int = 170, margen_px: int = 16) -> np.ndarray:
-    """Dibuja un logo (con transparencia) pegado arriba a la derecha del frame."""
+def superponer_logo(
+    frame: np.ndarray,
+    logo_rgba,
+    ancho_objetivo: int = 170,
+    margen_px: int = 16,
+    esquina: str = "arriba-derecha",
+) -> np.ndarray:
+    """Dibuja un logo (con transparencia) pegado en una esquina del frame.
+    'esquina' puede ser cualquiera de estas cuatro:
+    "arriba-derecha", "arriba-izquierda", "abajo-derecha", "abajo-izquierda"."""
     if logo_rgba is None:
         return frame
 
@@ -135,10 +165,20 @@ def superponer_logo(frame: np.ndarray, logo_rgba, ancho_objetivo: int = 170, mar
 
     logo_redimensionado = cv2.resize(logo_rgba, (ancho_objetivo, alto_objetivo), interpolation=cv2.INTER_AREA)
 
-    x1 = ancho_frame - margen_px
-    x0 = x1 - ancho_objetivo
-    y0 = margen_px
-    y1 = y0 + alto_objetivo
+    if "izquierda" in esquina:
+        x0 = margen_px
+        x1 = x0 + ancho_objetivo
+    else:  # "derecha"
+        x1 = ancho_frame - margen_px
+        x0 = x1 - ancho_objetivo
+
+    if "abajo" in esquina:
+        y1 = alto_frame - margen_px
+        y0 = y1 - alto_objetivo
+    else:  # "arriba"
+        y0 = margen_px
+        y1 = y0 + alto_objetivo
+
     if x0 < 0 or y0 < 0 or x1 > ancho_frame or y1 > alto_frame:
         return frame  # el logo no entra en el frame con este tamaño/margen
 
@@ -388,7 +428,10 @@ class SistemaParticulas:
 
 @dataclass
 class BolitaLogo:
-    """Una bolita individual con la imagen del logo, cayendo por gravedad."""
+    """Una bolita individual con la imagen del logo, cayendo por gravedad.
+    indice_sprite guarda CUÁL imagen le tocó a esta bolita en particular
+    (elegida al azar al nacer), para que puedan caer varias distintas
+    mezcladas al mismo tiempo en vez de una sola imagen para todas."""
     x: float
     y: float
     vx: float
@@ -397,6 +440,7 @@ class BolitaLogo:
     rotacion: float
     velocidad_rotacion: float
     vida: float
+    indice_sprite: int = 0
 
 
 class SistemaBolitasLogo:
@@ -417,23 +461,36 @@ class SistemaBolitasLogo:
     @property
     def sprite_actual(self):
         """Devuelve la imagen que se está usando ahora para las bolitas,
-        o None si no se pudo cargar ninguna."""
+        o None si no se pudo cargar ninguna. Ya no se usa para elegir con
+        qué imagen nace cada bolita (eso ahora es al azar, ver
+        generar_desde_arriba), pero queda por si se necesita en otro lado."""
         if not self._sprites:
             return None
         return self._sprites[self._indice_sprite_actual]
 
     def siguiente_sprite(self) -> None:
-        """Cambia a la siguiente imagen de la lista (cíclico). Se puede
-        llamar en cualquier momento, incluso con bolitas ya en pantalla:
-        las que ya existen conservan su imagen vieja, y de ahí en más
-        nacen con la nueva."""
+        """Cambia cuál es la imagen 'actual' (cíclico). Ya no hace falta
+        para que las bolitas se mezclen (eso pasa solo), pero se deja por
+        si en algún momento se quiere volver a usar."""
         if self._sprites:
             self._indice_sprite_actual = (self._indice_sprite_actual + 1) % len(self._sprites)
 
-    def generar_desde_arriba(self, cantidad: int, ancho_frame: int, margen_superior_px: float) -> None:
+    def generar_desde_arriba(
+        self,
+        cantidad: int,
+        ancho_frame: int,
+        margen_superior_px: float,
+        tamaño_min_px: int = 18,
+        tamaño_max_px: int = 34,
+    ) -> None:
         """Crea bolitas nuevas repartidas en el ancho del frame, apareciendo
-        apenas arriba del borde superior (no desde la mano ni el dedo)."""
-        if self.sprite_actual is None:
+        apenas arriba del borde superior (no desde la mano ni el dedo).
+        tamaño_min_px/tamaño_max_px controlan qué tan grandes o chicas
+        salen (ver ConfiguracionPipeline para cambiarlos fácil). Cada
+        bolita nueva elige al azar, de forma independiente, cuál de las
+        imágenes de rutas_sprites_bolitas le toca: así caen todas
+        mezcladas juntas en vez de una sola imagen por tanda."""
+        if not self._sprites:
             return
         for _ in range(cantidad):
             if len(self.bolitas) >= self.max_bolitas:
@@ -445,10 +502,11 @@ class SistemaBolitasLogo:
                     y=-random.uniform(5.0, margen_superior_px),
                     vx=random.uniform(-25.0, 25.0),
                     vy=random.uniform(40.0, 90.0),  # ya entran cayendo, no arrancan de cero
-                    tamaño=random.randint(18, 34),
+                    tamaño=random.randint(tamaño_min_px, tamaño_max_px),
                     rotacion=random.uniform(0.0, 360.0),
                     velocidad_rotacion=random.uniform(-180.0, 180.0),
                     vida=vida,
+                    indice_sprite=random.randrange(len(self._sprites)),
                 )
             )
 
@@ -467,12 +525,15 @@ class SistemaBolitasLogo:
         self.bolitas = vivas
 
     def dibujar(self, frame: np.ndarray) -> None:
-        sprite = self.sprite_actual
-        if sprite is None or not self.bolitas:
+        if not self._sprites or not self.bolitas:
             return
         alto_frame, ancho_frame = frame.shape[:2]
 
         for b in self.bolitas:
+            # Cada bolita usa la imagen que le tocó al nacer (indice_sprite),
+            # no una sola imagen compartida por todas.
+            indice = b.indice_sprite if b.indice_sprite < len(self._sprites) else 0
+            sprite = self._sprites[indice]
             tamaño = max(6, int(b.tamaño))
             sprite_redim = cv2.resize(sprite, (tamaño, tamaño), interpolation=cv2.INTER_AREA)
             matriz_rotacion = cv2.getRotationMatrix2D((tamaño / 2, tamaño / 2), b.rotacion, 1.0)
@@ -528,26 +589,32 @@ class ProcesadorPortal:
         self.ultimo_cambio_modo = 0.0
         self.ultimo_spawn_ok = 0.0
         self.ultimo_tiempo_frame = time.time()
+        self.ultimo_timestamp_ms = 0
 
         # Efectos visuales extra, cada uno en su propia clase/función.
         self.sistema_particulas = SistemaParticulas(max_particulas=config.max_particulas)
         self.logo_esquina = cargar_imagen_rgba(config.ruta_logo)
+        self.logo_esquina_secundario = cargar_imagen_rgba(config.ruta_logo_secundario)
         self.sistema_bolitas = SistemaBolitasLogo(
             rutas_sprites=config.rutas_sprites_bolitas,
             gravedad_px_s2=config.gravedad_bolitas_px_s2,
             max_bolitas=config.max_bolitas,
         )
 
-        # Configuración de MediaPipe para detectar manos.
-        self.mp_manos = mp.solutions.hands
-        self.mp_dibujo = mp.solutions.drawing_utils
-        self.detector = self.mp_manos.Hands(
-            static_image_mode=False,
-            max_num_hands=2,
-            model_complexity=1,
-            min_detection_confidence=0.8,
+        # Configuración de MediaPipe para detectar manos (API nueva de
+        # "tareas" de mediapipe >= 1.0; la vieja mp.solutions.hands ya
+        # no existe en esta versión). Necesita el archivo de modelo
+        # hand_landmarker.task, descargado en assets/.
+        ruta_modelo = resolver_ruta_recurso(config.ruta_modelo_manos)
+        opciones_base = mp_tasks.BaseOptions(model_asset_path=ruta_modelo)
+        opciones_detector = mp_vision.HandLandmarkerOptions(
+            base_options=opciones_base,
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_hands=2,
+            min_hand_detection_confidence=0.8,
             min_tracking_confidence=0.8,
         )
+        self.detector = mp_vision.HandLandmarker.create_from_options(opciones_detector)
 
     @property
     def nombre_filtro_actual(self) -> str:
@@ -583,7 +650,7 @@ class ProcesadorPortal:
         frente = cv2.bitwise_and(roi_procesada, mascara_3c)
         frame[y : y + h, x : x + w] = cv2.add(fondo, frente)
 
-        cv2.polylines(frame, [poligono], isClosed=True, color=(255, 255, 255), thickness=2)
+        cv2.polylines(frame, [poligono], isClosed=True, color=(255, 255, 255), thickness=1) #Este remarca con blanco los bordes
 
         color_particula = COLORES_FILTROS.get(clave_filtro, (255, 255, 255))
         self.sistema_particulas.generar_en_borde(poligono, color_particula, self.config.particulas_por_generacion)
@@ -595,19 +662,28 @@ class ProcesadorPortal:
         frame = cv2.flip(frame, 1)
         frame = cv2.resize(frame, (self.config.ancho_frame, self.config.alto_frame))
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # MediaPipe espera RGB, OpenCV trabaja en BGR
+        imagen_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-        resultados = self.detector.process(rgb)
         ahora = time.time()
+        # La API nueva de video pide timestamps en milisegundos, siempre
+        # crecientes. Nos aseguramos de que nunca se repita ni retroceda.
+        timestamp_ms = int(ahora * 1000)
+        if timestamp_ms <= self.ultimo_timestamp_ms:
+            timestamp_ms = self.ultimo_timestamp_ms + 1
+        self.ultimo_timestamp_ms = timestamp_ms
+        resultados = self.detector.detect_for_video(imagen_mp, timestamp_ms)
 
         puntas_por_mano = []
         cantidad_puños = 0
         es_moño = False
 
-        if resultados.multi_hand_landmarks:
-            for landmarks_mano in resultados.multi_hand_landmarks:
-                self.mp_dibujo.draw_landmarks(frame, landmarks_mano, self.mp_manos.HAND_CONNECTIONS)
+        if resultados.hand_landmarks:
+            for landmarks_mano in resultados.hand_landmarks:
+                # (antes acá se dibujaba el esqueleto de la mano con
+                # mp_dibujo.draw_landmarks; en la API nueva se puede volver
+                # a agregar dibujando manualmente si hace falta)
 
-                lm = landmarks_mano.landmark
+                lm = landmarks_mano
                 # Puntas de: pulgar, índice, medio, anular, meñique (en píxeles)
                 puntas = [(int(lm[i].x * self.config.ancho_frame), int(lm[i].y * self.config.alto_frame)) for i in [4, 8, 12, 16, 20]]
                 puntas_por_mano.append(puntas)
@@ -629,13 +705,15 @@ class ProcesadorPortal:
                             self.config.bolitas_por_generacion,
                             self.config.ancho_frame,
                             self.config.margen_superior_spawn_px,
+                            self.config.tamaño_min_bolita_px,
+                            self.config.tamaño_max_bolita_px,
                         )
                         self.ultimo_spawn_ok = ahora
 
             # --- Gesto: dos puños a la vez -> alterna modo 2D/3D ---
-            if cantidad_puños == 2 and (ahora - self.ultimo_cambio_modo > self.config.cooldown_modo_seg):
-                self.modo_3d = not self.modo_3d
-                self.ultimo_cambio_modo = ahora
+            #if cantidad_puños == 2 and (ahora - self.ultimo_cambio_modo > self.config.cooldown_modo_seg):
+            #    self.modo_3d = not self.modo_3d
+            #    self.ultimo_cambio_modo = ahora
 
             if self.modo_3d:
                 if len(puntas_por_mano) == 2:
@@ -670,16 +748,13 @@ class ProcesadorPortal:
         self.sistema_bolitas.dibujar(frame)
 
         self._dibujar_hud(frame, es_moño)
-        superponer_logo(frame, self.logo_esquina, self.config.ancho_logo, self.config.margen_logo_px)
+        superponer_logo(frame, self.logo_esquina, self.config.ancho_logo, self.config.margen_logo_px, esquina="abajo-izquierda")
+        superponer_logo(frame, self.logo_esquina_secundario, self.config.ancho_logo_secundario, self.config.margen_logo_secundario_px, esquina="abajo-derecha")
         return frame
 
     def _dibujar_hud(self, frame: np.ndarray, es_moño: bool) -> None:
-        """HUD = texto informativo superpuesto (modo actual, filtro actual, controles)."""
-        texto_modo = "3D Mesh" if self.modo_3d else ("2D Moño" if es_moño else "2D Cuadrado")
-        cv2.putText(frame, f"MODO: {texto_modo} [Tecla 'C' / Doble punio]", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-        cv2.putText(frame, f"FILTRO: {self.nombre_filtro_actual.upper()} [Pellizca / Tecla 'N'/'P']", (15, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        cv2.putText(frame, f"ESFERAS: 'OK' para tirarlas / Tecla 'B' cambia su imagen", (15, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
-        cv2.putText(frame, "'Q' para salir", (15, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
+        """HUD = texto informativo superpuesto (controles)."""
+       #cv2.putText(frame, "'F' pantalla completa / 'R' pantalla de inicio / 'Q' para salir", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
 
 
 NOMBRE_VENTANA = "[Nombre de la empresa]"
@@ -708,6 +783,41 @@ def ajustar_frame_a_ventana(frame: np.ndarray, nombre_ventana: str) -> np.ndarra
     return lienzo
 
 
+def mostrar_pantalla_inicio(nombre_ventana: str, ancho: int, alto: int) -> bool:
+    """Muestra una pantalla de bienvenida con instrucciones antes de
+    arrancar la cámara. Se queda esperando hasta que el usuario apriete
+    una tecla. Devuelve False si cerró la ventana o apretó 'Q' (para
+    salir sin llegar a abrir la cámara), True en cualquier otro caso."""
+    lienzo = np.zeros((alto, ancho, 3), dtype=np.uint8)
+
+    titulo = "CHALINTECH"
+    cv2.putText(lienzo, titulo, (ancho // 2 - 150, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (255, 255, 255), 3)
+
+    instrucciones = [
+        "Junta o separa las manos para armar el portal",
+        "Pellizca (pulgar + menique) para cambiar de filtro",
+        "Hace la senia de 'OK' para que llueva el logo",
+        "",
+        "Presiona cualquier tecla para comenzar...",
+    ]
+    y = 220
+    for linea in instrucciones:
+        color = (0, 255, 255) if linea.startswith("Presiona") else (200, 200, 200)
+        cv2.putText(lienzo, linea, (ancho // 2 - 260, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        y += 40
+
+    cv2.imshow(nombre_ventana, lienzo)
+
+    while True:
+        tecla = cv2.waitKey(50) & 0xFF
+        if cv2.getWindowProperty(nombre_ventana, cv2.WND_PROP_VISIBLE) < 1:
+            return False  # cerró la ventana con la X
+        if tecla == ord("q"):
+            return False  # quiere salir directamente
+        if tecla != 255:  # 255 = ninguna tecla apretada en este ciclo
+            return True
+
+
 def principal() -> None:
     config = ConfiguracionPipeline()
     procesador = ProcesadorPortal(config)
@@ -717,9 +827,20 @@ def principal() -> None:
         print("[ERROR] No se detectó la cámara.")
         return
 
-    # WINDOW_NORMAL habilita agrandar/achicar y mover la ventana a gusto.
+    # WINDOW_NORMAL habilita agrandar/achicar, mover y estirar la ventana
+    # a gusto (vertical, horizontal, como sea); con la tecla 'F' además se
+    # puede pasar a pantalla completa. ajustar_frame_a_ventana() se encarga
+    # de que la imagen se vea bien en cualquier tamaño/proporción, agregando
+    # franjas negras en vez de deformar la imagen.
     cv2.namedWindow(NOMBRE_VENTANA, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(NOMBRE_VENTANA, config.ancho_frame, config.alto_frame)
+
+    if not mostrar_pantalla_inicio(NOMBRE_VENTANA, config.ancho_frame, config.alto_frame):
+        captura.release()
+        cv2.destroyAllWindows()
+        return
+
+    pantalla_completa = False
 
     while True:
         capturo_bien, frame = captura.read()
@@ -739,8 +860,8 @@ def principal() -> None:
         tecla = cv2.waitKey(1) & 0xFF
         if tecla == ord("q"):
             break
-        elif tecla == ord("c"):
-            procesador.modo_3d = not procesador.modo_3d
+        #elif tecla == ord("c"):
+        #    procesador.modo_3d = not procesador.modo_3d
         elif tecla == ord("n"):
             procesador.ciclar_filtro(1)
         elif tecla == ord("p"):
@@ -749,6 +870,21 @@ def principal() -> None:
             procesador.sistema_bolitas.siguiente_sprite()
         elif tecla == ord("s"):
             cv2.imwrite(f"cap_{int(time.time())}.png", frame_procesado)
+        elif tecla == ord("f"):
+            # Alterna entre ventana normal (se puede mover/estirar) y
+            # pantalla completa, adaptándose al monitor que sea.
+            pantalla_completa = not pantalla_completa
+            cv2.setWindowProperty(
+                NOMBRE_VENTANA,
+                cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN if pantalla_completa else cv2.WINDOW_NORMAL,
+            )
+        elif tecla == ord("r"):
+            # Vuelve a mostrar la pantalla de inicio con las instrucciones,
+            # sin cerrar el programa. Si ahí el usuario cierra la ventana
+            # o aprieta 'Q', recién ahí cortamos todo.
+            if not mostrar_pantalla_inicio(NOMBRE_VENTANA, config.ancho_frame, config.alto_frame):
+                break
 
     captura.release()
     cv2.destroyAllWindows()
