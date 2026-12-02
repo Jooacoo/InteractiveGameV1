@@ -64,7 +64,15 @@ class ConfiguracionPipeline:
     particulas_por_generacion: int = 4
     max_particulas: int = 260
 
-    # --- Logo fijo de la esquina (abajo a la izquierda) ---
+    # --- Logos de empresas en la esquina (abajo a la izquierda) ---
+    # Se cargan TODAS las imágenes de esta carpeta (png, jpg, jpeg, webp, bmp)
+    # en orden alfabético. Si hay más de una, van rotando solas cada
+    # 'segundos_por_logo' con una transición glitch. Si hay una sola, queda
+    # fija y sin efecto.
+    carpeta_logos: str = "assets/logos"
+    segundos_por_logo: float = 5.0
+    duracion_glitch_seg: float = 0.6
+    # Respaldo: si la carpeta no existe o está vacía, se usa este logo.
     ruta_logo: str = "assets/chalintech_logo.png"
     ancho_logo: int = 170
     margen_logo_px: int = 16
@@ -83,8 +91,10 @@ class ConfiguracionPipeline:
     ruta_modelo_manos: str = "assets/hand_landmarker.task"
 
     # --- Esferas del logo, con el gesto "OK" 👌 ---
-    # Lista de imágenes disponibles para las bolitas: se puede tener más
-    # de una y cambiar entre ellas con la tecla 'B'.
+    # Se cargan TODAS las imágenes de esta carpeta como bolitas; cada una
+    # que nace elige una al azar, así caen mezcladas.
+    carpeta_sprites_bolitas: str = "assets/bolitas"
+    # Respaldo: si la carpeta no existe o está vacía, se usa esta lista.
     rutas_sprites_bolitas: List[str] = field(
         default_factory=lambda: [
             "assets/chalintech_icon.png",
@@ -144,6 +154,22 @@ def cargar_imagen_rgba(ruta: str):
     return img
 
 
+EXTENSIONES_IMAGEN = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def listar_imagenes_carpeta(carpeta: str) -> List[str]:
+    """Devuelve las rutas de todas las imágenes de una carpeta, ordenadas
+    alfabéticamente. Si la carpeta no existe o está vacía devuelve una
+    lista vacía (sin romper el programa)."""
+    if not carpeta:
+        return []
+    carpeta_resuelta = resolver_ruta_recurso(carpeta)
+    if not os.path.isdir(carpeta_resuelta):
+        return []
+    nombres = sorted(n for n in os.listdir(carpeta_resuelta) if n.lower().endswith(EXTENSIONES_IMAGEN))
+    return [os.path.join(carpeta_resuelta, n) for n in nombres]
+
+
 def superponer_logo(
     frame: np.ndarray,
     logo_rgba,
@@ -188,6 +214,109 @@ def superponer_logo(
     mezcla = logo_bgr * alpha + roi.astype(np.float32) * (1.0 - alpha)
     frame[y0:y1, x0:x1] = mezcla.astype(np.uint8)
     return frame
+
+
+class CarruselLogos:
+    """Rota entre varios logos con una transición estilo glitch.
+    - Todos los logos se acomodan en una misma "caja" del mismo tamaño
+      (centrados, sin deformarse), para que la transición no salte.
+    - Con 1 solo logo no hay rotación ni efecto.
+    - Con 2 o más: se muestra cada uno 'segundos_por_logo' y después se
+      hace el glitch (franjas desplazadas, canales RGB separados y líneas
+      de ruido) durante 'duracion_glitch_seg' hasta que aparece el siguiente."""
+
+    def __init__(self, rutas: List[str], ancho_objetivo: int, segundos_por_logo: float = 5.0, duracion_glitch_seg: float = 0.6):
+        logos = [cargar_imagen_rgba(r) for r in rutas]
+        logos = [l for l in logos if l is not None]
+        self.segundos_por_logo = segundos_por_logo
+        self.duracion_glitch_seg = max(0.05, duracion_glitch_seg)
+        self._logos = self._normalizar(logos, ancho_objetivo)
+        self._indice = 0
+        self._t_ref = time.time()  # inicio del logo actual (o de la transición)
+        self._en_transicion = False
+
+    @staticmethod
+    def _normalizar(logos: list, ancho: int) -> list:
+        """Mete todos los logos en lienzos RGBA del mismo tamaño."""
+        if not logos:
+            return []
+        altos_a_ancho_completo = [int(l.shape[0] * ancho / l.shape[1]) for l in logos]
+        alto_caja = max(1, min(max(altos_a_ancho_completo), ancho))  # tope: caja cuadrada
+        normalizados = []
+        for l in logos:
+            escala = min(ancho / l.shape[1], alto_caja / l.shape[0])
+            nw, nh = max(1, int(l.shape[1] * escala)), max(1, int(l.shape[0] * escala))
+            chico = cv2.resize(l, (nw, nh), interpolation=cv2.INTER_AREA)
+            lienzo = np.zeros((alto_caja, ancho, 4), dtype=np.uint8)
+            x0, y0 = (ancho - nw) // 2, (alto_caja - nh) // 2
+            lienzo[y0 : y0 + nh, x0 : x0 + nw] = chico
+            normalizados.append(lienzo)
+        return normalizados
+
+    @property
+    def cantidad(self) -> int:
+        return len(self._logos)
+
+    def imagen_actual(self, ahora: float):
+        """Devuelve la imagen RGBA a dibujar en este instante (o None si no
+        hay ningún logo cargado)."""
+        if not self._logos:
+            return None
+        if len(self._logos) == 1:
+            return self._logos[0]
+
+        if not self._en_transicion:
+            if ahora - self._t_ref < self.segundos_por_logo:
+                return self._logos[self._indice]
+            self._en_transicion = True
+            self._t_ref = ahora
+
+        progreso = (ahora - self._t_ref) / self.duracion_glitch_seg
+        siguiente = (self._indice + 1) % len(self._logos)
+        if progreso >= 1.0:
+            self._indice = siguiente
+            self._en_transicion = False
+            self._t_ref = ahora
+            return self._logos[self._indice]
+        return self._componer_glitch(self._logos[self._indice], self._logos[siguiente], progreso)
+
+    @staticmethod
+    def _componer_glitch(a: np.ndarray, b: np.ndarray, progreso: float) -> np.ndarray:
+        """Mezcla el logo saliente (a) con el entrante (b). Al principio
+        casi todas las franjas son de 'a', al final casi todas de 'b', y la
+        intensidad del desorden es máxima en la mitad de la transición."""
+        h, w = a.shape[:2]
+        intensidad = float(np.sin(np.pi * progreso))  # 0 -> 1 -> 0
+
+        # 1) Franjas horizontales: cada una sale de 'a' o 'b' y se corre de lado.
+        salida = np.empty_like(a)
+        y = 0
+        while y < h:
+            y1 = min(h, y + random.randint(2, max(3, h // 6)))
+            fuente = b if random.random() < progreso else a
+            franja = fuente[y:y1]
+            if random.random() < intensidad * 0.8:
+                desplazamiento = int(random.randint(-(w // 3), w // 3) * intensidad)
+                franja = np.roll(franja, desplazamiento, axis=1)
+            salida[y:y1] = franja
+            y = y1
+
+        # 2) Separación de canales (efecto aberración cromática RGB).
+        d = int(1 + intensidad * 8)
+        blue, green, red, alpha = cv2.split(salida)
+        red = np.roll(red, d, axis=1)
+        blue = np.roll(blue, -d, axis=1)
+        alpha = np.maximum(alpha, np.maximum(np.roll(alpha, d, axis=1), np.roll(alpha, -d, axis=1)))
+        salida = cv2.merge([blue, green, red, alpha])
+
+        # 3) Algunas líneas finas de ruido de colores.
+        for _ in range(int(1 + intensidad * 3)):
+            ly = random.randint(0, h - 1)
+            lx0 = random.randint(0, w - 1)
+            lx1 = min(w, lx0 + random.randint(max(1, w // 6), max(2, w // 2)))
+            salida[ly : ly + 1, lx0:lx1, :3] = np.random.randint(0, 255, (1, lx1 - lx0, 3), dtype=np.uint8)
+            salida[ly : ly + 1, lx0:lx1, 3] = 255
+        return salida
 
 
 class BancoDeFiltros:
@@ -593,10 +722,14 @@ class ProcesadorPortal:
 
         # Efectos visuales extra, cada uno en su propia clase/función.
         self.sistema_particulas = SistemaParticulas(max_particulas=config.max_particulas)
-        self.logo_esquina = cargar_imagen_rgba(config.ruta_logo)
+        rutas_logos = listar_imagenes_carpeta(config.carpeta_logos) or ([config.ruta_logo] if config.ruta_logo else [])
+        self.carrusel_logos = CarruselLogos(
+            rutas_logos, config.ancho_logo, config.segundos_por_logo, config.duracion_glitch_seg
+        )
         self.logo_esquina_secundario = cargar_imagen_rgba(config.ruta_logo_secundario)
+        rutas_bolitas = listar_imagenes_carpeta(config.carpeta_sprites_bolitas) or config.rutas_sprites_bolitas
         self.sistema_bolitas = SistemaBolitasLogo(
-            rutas_sprites=config.rutas_sprites_bolitas,
+            rutas_sprites=rutas_bolitas,
             gravedad_px_s2=config.gravedad_bolitas_px_s2,
             max_bolitas=config.max_bolitas,
         )
@@ -748,7 +881,7 @@ class ProcesadorPortal:
         self.sistema_bolitas.dibujar(frame)
 
         self._dibujar_hud(frame, es_moño)
-        superponer_logo(frame, self.logo_esquina, self.config.ancho_logo, self.config.margen_logo_px, esquina="abajo-izquierda")
+        superponer_logo(frame, self.carrusel_logos.imagen_actual(ahora), self.config.ancho_logo, self.config.margen_logo_px, esquina="abajo-izquierda")
         superponer_logo(frame, self.logo_esquina_secundario, self.config.ancho_logo_secundario, self.config.margen_logo_secundario_px, esquina="abajo-derecha")
         return frame
 
@@ -757,7 +890,7 @@ class ProcesadorPortal:
        #cv2.putText(frame, "'F' pantalla completa / 'R' pantalla de inicio / 'Q' para salir", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 2)
 
 
-NOMBRE_VENTANA = "[Nombre de la empresa]"
+NOMBRE_VENTANA = "Bienvenidos a ChalinTech"
 
 
 def ajustar_frame_a_ventana(frame: np.ndarray, nombre_ventana: str) -> np.ndarray:
